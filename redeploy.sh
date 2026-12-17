@@ -319,7 +319,8 @@ for acct in "${V1V2_ACCOUNTS[@]}"; do
     deploy_vercel "$acct" vercel-opencode-proxy v1 & PIDS+=("$!")
   fi
   if want_group_for_account "$acct" v2; then
-    deploy_vercel "$acct" vercel-opencode-proxy-v2 v2 & PIDS+=("$!")
+    deploy_vercel "$acct" vercel-opencode-proxy2 v2 & PIDS+=("$!")
+    deploy_vercel "$acct" vercel-opencode-proxy-v2 v2-alt & PIDS+=("$!")
   fi
 done
 

@@ -13,6 +13,7 @@ function clientIp(request: Request): string {
 }
 
 async function gate(ctx: ActionCtx, request: Request): Promise<Response | null> {
+  if (process.env.REQUIRE_PROXY_KEY !== "true") return null;
   const provided = (
     request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ??
     request.headers.get("x-proxy-key") ??

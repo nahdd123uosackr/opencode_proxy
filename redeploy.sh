@@ -21,9 +21,8 @@ export KUBECONFIG="${KUBECONFIG:-/home/debian/.kube/config}"
 #   ./redeploy.sh oracle1            오라클1 로컬 서비스만
 #   ./redeploy.sh oracle2            오라클2 로컬 서비스만
 #   ./redeploy.sh local              oracle1 + oracle2
-#   ./redeploy.sh clever             Clever Cloud (Node 12) Git push 자동 배포
 #   ./redeploy.sh github             GitHub main push (Render Node 11 + Deplexo Node 13 자동 빌드 트리거)
-#   ./redeploy.sh containers         clever + github (신규 컨테이너 노드 전체)
+#   ./redeploy.sh containers         github (신규 컨테이너 노드 전체)
 #   ./redeploy.sh convex             Convex 12개 배포 (c1~c12, conv/proxy) npx convex deploy
 #   ./redeploy.sh convex 3           Convex 3번째 배포(dashing-leopard-797)만
 #   ./redeploy.sh nahdd1234          그 계정의 v1/v2/v3/v4 전부 (있는 것만)
@@ -268,21 +267,6 @@ deploy_local() {
   echo "local|${host}|-|${ok}" >> "$RESULTS"
 }
 
-deploy_clever() {
-  local remote="clever"
-  local url="https://app-66ffa726-7e8c-4adb-b6a8-fa11e9f43427.cleverapps.io"
-  local log="$WORKDIR/clever.log"
-  local ok=FAIL
-  (
-    cd "$REPO"
-    git push "$remote" main:master --force > "$log" 2>&1
-  )
-  if [ $? -eq 0 ] || grep -qE "SUCCESS|The application has successfully been queued|Everything up-to-date" "$log" 2>/dev/null; then
-    ok=OK
-  fi
-  echo "clever|clever-cloud|${url}|${ok}" >> "$RESULTS"
-}
-
 deploy_github() {
   local log="$WORKDIR/github.log"
   local ok=FAIL
@@ -352,10 +336,6 @@ if target_has all || target_has local || target_has oracle2; then
   deploy_local oracle2 & PIDS+=("$!")
 fi
 
-if target_has all || target_has containers || target_has clever; then
-  deploy_clever & PIDS+=("$!")
-fi
-
 if target_has all || target_has containers || target_has github; then
   deploy_github & PIDS+=("$!")
 fi
@@ -410,14 +390,12 @@ fi
 rm -rf "$WORKDIR"
 
 # =============================================================================
-# 신규 PaaS 컨테이너 노드 재배포 가이드 (Node 11, 12, 13)
+# 신규 PaaS 컨테이너 노드 재배포 가이드 (Node 11, 13)
 # =============================================================================
 # 1. Render (Node 11):
 #    - GitHub nahdd123uosackr/opencode_proxy 연결되어 있으므로 main 브랜치 git push 시 자동 빌드/재배포됨.
 #    - 수동 트리거: Render 대시보드 -> Manual Deploy -> Deploy latest commit
-# 2. Clever Cloud (Node 12):
-#    - Git push 배포: git push git+ssh://git@push-par-clevercloud-customers.services.clever-cloud.com/app_66ffa726-7e8c-4adb-b6a8-fa11e9f43427.git main
-# 3. Deplexo (Node 13):
+# 2. Deplexo (Node 13):
 #    - GitHub nahdd123uosackr/opencode_proxy 연결되어 있으므로 main 브랜치 git push 시 자동 빌드/재배포됨.
 #    - 수동 트리거: Deplexo 대시보드 -> Re-deploy
 # =============================================================================

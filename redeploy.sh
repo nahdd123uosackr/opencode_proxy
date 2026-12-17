@@ -254,12 +254,12 @@ deploy_local() {
   else
     local SSH_CMD="ssh -F /dev/null -i /home/debian/.ssh/id_ed25519 -o StrictHostKeyChecking=no -o ConnectTimeout=8 debian@192.168.200.1"
     local SCP_CMD="scp -F /dev/null -i /home/debian/.ssh/id_ed25519 -o StrictHostKeyChecking=no -o ConnectTimeout=8"
-    \$SSH_CMD "sudo cp $remote_path ${remote_path}.bak-\61123-164727-pre-redeploy" >/dev/null 2>&1
-    \$SCP_CMD "$SRC_LOCAL" "debian@192.168.200.1:/tmp/index.check.js" >/dev/null 2>&1
-    \$SCP_CMD "$REPO/api/opencodeCanonical.js" "debian@192.168.200.1:/tmp/opencodeCanonical.js" >/dev/null 2>&1
-    \$SCP_CMD "$REPO/server.js" "debian@192.168.200.1:/tmp/server.js" >/dev/null 2>&1
-    \$SCP_CMD "$REPO/utls_bridge/utls_bridge" "debian@192.168.200.1:/tmp/utls_bridge" >/dev/null 2>&1
-    \$SSH_CMD "node --check /tmp/index.check.js && node --check /tmp/opencodeCanonical.js && sudo cp /tmp/index.check.js $remote_path && sudo cp /tmp/opencodeCanonical.js $remote_canon && sudo cp /tmp/server.js /opt/opencode-proxy/server.js && sudo cp /tmp/utls_bridge /opt/opencode-proxy/utls_bridge && sudo chmod +x /opt/opencode-proxy/utls_bridge && sudo systemctl restart $svc && sleep 2 && sudo systemctl is-active $svc" \
+    $SSH_CMD "sudo cp $remote_path ${remote_path}.bak-\61123-164727-pre-redeploy" >/dev/null 2>&1
+    $SCP_CMD "$SRC_LOCAL" "debian@192.168.200.1:/tmp/index.check.js" >/dev/null 2>&1
+    $SCP_CMD "$REPO/api/opencodeCanonical.js" "debian@192.168.200.1:/tmp/opencodeCanonical.js" >/dev/null 2>&1
+    $SCP_CMD "$REPO/server.js" "debian@192.168.200.1:/tmp/server.js" >/dev/null 2>&1
+    $SCP_CMD "$REPO/utls_bridge/utls_bridge" "debian@192.168.200.1:/tmp/utls_bridge" >/dev/null 2>&1
+    $SSH_CMD "node --check /tmp/index.check.js && node --check /tmp/opencodeCanonical.js && sudo cp /tmp/index.check.js $remote_path && sudo cp /tmp/opencodeCanonical.js $remote_canon && sudo cp /tmp/server.js /opt/opencode-proxy/server.js && sudo cp /tmp/utls_bridge /opt/opencode-proxy/utls_bridge && sudo chmod +x /opt/opencode-proxy/utls_bridge && sudo systemctl restart $svc && sleep 2 && sudo systemctl is-active $svc" \
       > "$WORKDIR/local-${host}.log" 2>&1
   fi
 

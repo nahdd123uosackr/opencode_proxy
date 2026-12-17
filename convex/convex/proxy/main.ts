@@ -564,6 +564,81 @@ async function getDahlModels() {
   return dahlModelsCache || [];
 }
 
+// === GrexLabs 프로바이더 (완전 무인증 :free 모델 — auto:free 및 *:free) ===
+const GREXLABS_BASE = 'https://www.grexlabs.in/api';
+const GREXLABS_FALLBACK_FREE_MODELS = [
+  'auto:free',
+  'deepseek/deepseek-v4:free',
+  'nvidia/nemotron-3-ultra-550b:free',
+  'meta/llama-3.2-3b:free',
+  'google/gemma-3-4b:free',
+  'meta/llama-3-70b:free',
+  'mistralai/mistral-small-2409:free',
+  'meta/llama-4-maverick:free',
+  'moonshotai/kimi-k4:free',
+  'zhipu/glm-5.3:free',
+  'deepseek/deepseek-r2:free',
+  'nvidia/nemotron-3-ultra-550b-a55b:free',
+  'baidu/ernie-5.5-flash-preview:free',
+  'nvidia/nemotron-3.5-super-vl:free',
+  'nvidia/nemotron-3.5-lightning:free',
+  'particle-ai/particle-1:free',
+  'inclusionai/ling-3.2-flash:free',
+  'recursive/flint-v1.0:free',
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
+  'google/gemma-4-31b-it:free',
+  'google/gemma-4-26b-a4b-it:free',
+];
+let grexlabsModelsCache: any[] | null = null;
+let grexlabsModelsCacheTime = 0;
+async function getGrexlabsModels() {
+  const now = Date.now();
+  if (grexlabsModelsCache && (now - grexlabsModelsCacheTime) < 300000) return grexlabsModelsCache;
+  const nowSec = Math.floor(now / 1000);
+  try {
+    const r = await fetch(GREXLABS_BASE + '/v1/models', { signal: AbortSignal.timeout(30000) });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    const list = (j.data || [])
+      .filter((m: any) => m && m.id && (m.id === 'auto:free' || /:free$/i.test(m.id)))
+      .map((m: any) => ({ id: 'grexlabs/' + m.id, object: 'model', created: nowSec, owned_by: 'grexlabs' }));
+    if (list.length > 0) {
+      grexlabsModelsCache = list; grexlabsModelsCacheTime = now;
+    }
+  } catch (e) { console.error('[grexlabs models] fail', String(e).slice(0, 80)); }
+  return grexlabsModelsCache || GREXLABS_FALLBACK_FREE_MODELS.map((id) => ({ id: 'grexlabs/' + id, object: 'model', created: nowSec, owned_by: 'grexlabs' }));
+}
+
+async function forwardGrexlabs(request: Request, upstreamPath: string, body: any) {
+  const realModel = String(body.model || '').replace(/^grexlabs\//i, '');
+  const isStream = !!body.stream;
+  const gHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: isStream ? 'text/event-stream' : 'application/json',
+  };
+  const clientAuth = request.headers.get('authorization') || request.headers.get('x-api-key') || '';
+  const explicitKey = clientAuth.replace(/^Bearer\s+/i, '').trim();
+  if (explicitKey.startsWith('sk-gl-')) {
+    gHeaders.Authorization = `Bearer ${explicitKey}`;
+  }
+  const gr = await fetch(GREXLABS_BASE + upstreamPath, {
+    method: 'POST',
+    headers: gHeaders,
+    body: JSON.stringify({ ...body, model: realModel }),
+    signal: AbortSignal.timeout(120000),
+  });
+  if (isStream && gr.ok && gr.body) {
+    return new Response(gr.body, {
+      status: 200,
+      headers: { ...CORS, 'Content-Type': gr.headers.get('content-type') || 'text/event-stream', 'Cache-Control': 'no-store' },
+    });
+  }
+  return new Response(await gr.text(), {
+    status: gr.status,
+    headers: { ...CORS, 'Content-Type': gr.headers.get('content-type') || 'application/json', 'Cache-Control': 'no-store' },
+  });
+}
+
 async function getFreeModelsExpanded() {
   const now = Date.now();
   if (modelsCache && (now - modelsCacheTime) < MODELS_TTL) return modelsCache;
@@ -1077,7 +1152,7 @@ export async function handleRequest(request: Request, env?: unknown): Promise<Re
     if (pathname === '/health' || pathname === '/v1/health') {
       return json({ status: 'ok', upstream: UPSTREAM });
     }
-    const isNativeProtocolPrefix = pathname.startsWith('/res/') || pathname.startsWith('/chat/') || pathname.startsWith('/mes/') || pathname.startsWith('/kilo/') || pathname.startsWith('/blockrun/') || pathname.startsWith('/uncloseai/') || pathname.startsWith('/dahl/');
+    const isNativeProtocolPrefix = pathname.startsWith('/res/') || pathname.startsWith('/chat/') || pathname.startsWith('/mes/') || pathname.startsWith('/kilo/') || pathname.startsWith('/blockrun/') || pathname.startsWith('/uncloseai/') || pathname.startsWith('/dahl/') || pathname.startsWith('/grexlabs/');
     if ((pathname.startsWith('/v1/') || isNativeProtocolPrefix) && !authOk(request, env)) {
       return json({ error: { type: 'authentication_error', message: 'Invalid API key' } }, 401);
     }
@@ -1400,6 +1475,23 @@ export async function handleRequest(request: Request, env?: unknown): Promise<Re
       } catch (e) { return json({ error: { message: e.message } }, 502); }
     }
 
+    if (request.method === 'GET' && pathname === '/grexlabs/v1/models') {
+      try {
+        const models = await getGrexlabsModels();
+        const data = models.map((m: any) => ({ ...m, id: String(m.id).replace(/^grexlabs\//, '') }));
+        return json({ object: 'list', data });
+      } catch (e) { return json({ error: { message: e.message } }, 502); }
+    }
+
+    if (request.method === 'POST' && (pathname === '/grexlabs/v1/chat/completions' || pathname === '/grexlabs/v1/messages' || pathname === '/grexlabs/v1/responses')) {
+      const rawText = await request.text();
+      let pbody; try { pbody = JSON.parse(rawText || '{}'); } catch { return json({ error: { message: 'Invalid JSON' } }, 400); }
+      if (!pbody.model) return json({ error: { message: 'model required' } }, 400);
+      try {
+        return await forwardGrexlabs(request, pathname.slice('/grexlabs'.length), pbody);
+      } catch (e) { return json({ error: { message: e.message } }, 502); }
+    }
+
     if (request.method === 'GET' && pathname === '/v1/models') {
       try {
         if (isOpencodePrefix) {
@@ -1427,6 +1519,7 @@ export async function handleRequest(request: Request, env?: unknown): Promise<Re
         try { data = data.concat(await getUncloseaiModels()); } catch {}
         try { data = data.concat(await getBlockrunModels()); } catch {}
         try { data = data.concat(await getDahlModels()); } catch {}
+        try { data = data.concat(await getGrexlabsModels()); } catch {}
         data.sort((a, b) => a.id.localeCompare(b.id));
         return json({ object: 'list', data });
       } catch (e) { return json({ error: { message: e.message } }, 500); }
@@ -1484,6 +1577,12 @@ export async function handleRequest(request: Request, env?: unknown): Promise<Re
       // === UncloseAI/Dahl 모델 (uncloseai/, dahl/ 접두사) — kilo/zen 키 체계와 완전
       // 무관하게 직접 포워드. 클라이언트가 보낸 Authorization은 무시하고 각 업스트림에
       // 맞는 인증을 여기서 직접 구성한다(uncloseai는 무인증, dahl은 우리가 자체 발급한 토큰). ===
+      if (/^grexlabs\//i.test(String(body.model || ''))) {
+        if (pathname === '/v1/chat/completions' || pathname === '/v1/messages' || pathname === '/v1/responses') {
+          return await forwardGrexlabs(request, pathname, body);
+        }
+        return json({ error: { message: `Unsupported route ${pathname} for grexlabs` } }, 400);
+      }
       if (/^(blockrun|uncloseai|dahl)\//i.test(String(body.model || ''))) {
         const isDahl = /^dahl\//i.test(String(body.model || ''));
         const isBlockrun = /^blockrun\//i.test(String(body.model || ''));

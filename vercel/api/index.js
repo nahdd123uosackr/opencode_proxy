@@ -3,16 +3,31 @@ const crypto = require('node:crypto');
 const UPSTREAM = process.env.UPSTREAM || 'https://opencode.ai/inference/v1';
 const FREE_TIER_INFERENCE_BASE_URL = 'https://opencode.ai/inference/v1';
 
-function getUpstreamUrl(path, isFreeTier) {
+function resolveReqUpstream(req) {
+  if (!req || !req.headers) return null;
+  const direct = req.headers['x-upstream'];
+  if (direct) return direct;
+  const proxyPort = req.headers['x-proxy-port'];
+  if (proxyPort) {
+    const p = parseInt(proxyPort, 10);
+    if (p >= 10801 && p <= 10830) {
+      return 'http://127.0.0.1:' + (18000 + (p - 10000)) + '/inference/v1';
+    }
+  }
+  return null;
+}
+
+function getUpstreamUrl(path, isFreeTier, reqUpstream) {
+  const base = reqUpstream || UPSTREAM;
   // 로컬 uTLS 브릿지(127.0.0.1:18791 등)를 거칠 때는 호스트/포트를 유지
-  if (UPSTREAM.includes('127.0.0.1') || UPSTREAM.includes('localhost') || UPSTREAM.includes('192.168.')) {
-    return UPSTREAM + path;
+  if (base.includes('127.0.0.1') || base.includes('localhost') || base.includes('192.168.')) {
+    return base + path;
   }
   // OmniRoute PR #19128: 무료 모델은 반드시 https://opencode.ai/inference/v1 으로 전송
   if (isFreeTier) {
     return FREE_TIER_INFERENCE_BASE_URL + path;
   }
-  return UPSTREAM + path;
+  return base + path;
 }
 
 let opencodeCanonical = null;
@@ -237,6 +252,96 @@ async function getDahlModels() {
     console.error('[dahl models] fail', e.message);
   }
   return dahlModelsCache || [];
+}
+
+// === GrexLabs 프로바이더 (완전 무인증 :free 모델 — auto:free 및 *:free) ===
+const GREXLABS_BASE = 'https://www.grexlabs.in/api';
+const GREXLABS_FALLBACK_FREE_MODELS = [
+  'auto:free',
+  'deepseek/deepseek-v4:free',
+  'nvidia/nemotron-3-ultra-550b:free',
+  'meta/llama-3.2-3b:free',
+  'google/gemma-3-4b:free',
+  'meta/llama-3-70b:free',
+  'mistralai/mistral-small-2409:free',
+  'meta/llama-4-maverick:free',
+  'moonshotai/kimi-k4:free',
+  'zhipu/glm-5.3:free',
+  'deepseek/deepseek-r2:free',
+  'nvidia/nemotron-3-ultra-550b-a55b:free',
+  'baidu/ernie-5.5-flash-preview:free',
+  'nvidia/nemotron-3.5-super-vl:free',
+  'nvidia/nemotron-3.5-lightning:free',
+  'particle-ai/particle-1:free',
+  'inclusionai/ling-3.2-flash:free',
+  'recursive/flint-v1.0:free',
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
+  'google/gemma-4-31b-it:free',
+  'google/gemma-4-26b-a4b-it:free',
+];
+let grexlabsModelsCache = null, grexlabsModelsCacheTime = 0;
+
+async function getGrexlabsModels() {
+  const now = Date.now();
+  if (grexlabsModelsCache && (now - grexlabsModelsCacheTime) < 300000) return grexlabsModelsCache;
+  const nowSec = Math.floor(now / 1000);
+  try {
+    const r = await fetch(GREXLABS_BASE + '/v1/models', { signal: AbortSignal.timeout(30000) });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    // GrexLabs docs: only :free models (including auto:free) work without an sk-gl- API key
+    const list = (j.data || [])
+      .filter(m => m && m.id && (m.id === 'auto:free' || /:free$/i.test(m.id)))
+      .map(m => ({ id: 'grexlabs/' + m.id, object: 'model', created: nowSec, owned_by: 'grexlabs' }));
+    if (list.length > 0) {
+      grexlabsModelsCache = list;
+      grexlabsModelsCacheTime = now;
+      return list;
+    }
+  } catch (e) {
+    console.error('[grexlabs models] fail', e.message);
+  }
+  return grexlabsModelsCache || GREXLABS_FALLBACK_FREE_MODELS.map(id => ({ id: 'grexlabs/' + id, object: 'model', created: nowSec, owned_by: 'grexlabs' }));
+}
+
+async function forwardGrexlabs(req, res, upstreamPath, body) {
+  const realModel = String(body.model || '').replace(/^grexlabs\//i, '');
+  const isStream = !!body.stream;
+  const gHeaders = {
+    'Content-Type': 'application/json',
+    'Accept': isStream ? 'text/event-stream' : 'application/json',
+  };
+  const clientAuth = req.headers['authorization'] || req.headers['x-api-key'] || '';
+  const explicitKey = clientAuth.replace(/^Bearer\s+/i, '').trim();
+  if (explicitKey.startsWith('sk-gl-')) {
+    gHeaders['Authorization'] = `Bearer ${explicitKey}`;
+  }
+  try {
+    const gr = await fetch(GREXLABS_BASE + upstreamPath, {
+      method: 'POST',
+      headers: gHeaders,
+      body: JSON.stringify({ ...body, model: realModel }),
+      signal: AbortSignal.timeout(parseInt(process.env.GREXLABS_TIMEOUT_MS || process.env.UNCLOSEAI_DAHL_TIMEOUT_MS || '120000', 10)),
+    });
+    const ct = gr.headers.get('content-type') || 'application/json';
+    res.writeHead(gr.status, { 'Content-Type': ct, 'Cache-Control': 'no-store' });
+    if (isStream && gr.ok && gr.body && ct.includes('text/event-stream')) {
+      const reader = gr.body.getReader();
+      const dec = new TextDecoder();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          res.write(dec.decode(value, { stream: true }));
+        }
+      } catch {}
+      return res.end();
+    }
+    return res.end(await gr.text());
+  } catch (e) {
+    res.writeHead(502, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ error: { message: e.message } }));
+  }
 }
 
 const PROXY_API_KEY = process.env.PROXY_API_KEY || '';
@@ -1785,6 +1890,10 @@ function parseModel(requested) {
     m = parts.slice(0, -1).join(':');
   }
   m = m.replace(/^opencode\//, '');
+  if (variant === 'free') {
+    if (!m.endsWith('-free')) m = m + '-free';
+    variant = null;
+  }
   return { upstreamModel: m, variant };
 }
 
@@ -1883,7 +1992,7 @@ const handle = async (req, res) => {
     }
   }
 
-  const isNativeProtocolPrefix = pathname.startsWith('/res/') || pathname.startsWith('/chat/') || pathname.startsWith('/mes/') || pathname.startsWith('/kilo/') || pathname.startsWith('/uncloseai/') || pathname.startsWith('/dahl/') || pathname.startsWith('/blockrun/');
+  const isNativeProtocolPrefix = pathname.startsWith('/res/') || pathname.startsWith('/chat/') || pathname.startsWith('/mes/') || pathname.startsWith('/kilo/') || pathname.startsWith('/uncloseai/') || pathname.startsWith('/dahl/') || pathname.startsWith('/blockrun/') || pathname.startsWith('/grexlabs/');
   if ((pathname.startsWith('/v1/') || isNativeProtocolPrefix) && !authOk(req)) {
     res.writeHead(401, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ error: { type: 'authentication_error', message: 'Invalid API key' } }));
@@ -1962,6 +2071,10 @@ const handle = async (req, res) => {
         const dahl = await getDahlModels();
         data = data.concat(dahl);
       } catch {}
+      try {
+        const grexlabs = await getGrexlabsModels();
+        data = data.concat(grexlabs);
+      } catch {}
       data.sort((a, b) => a.id.localeCompare(b.id));
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ object: 'list', data }));
@@ -1985,6 +2098,9 @@ const handle = async (req, res) => {
     const hasUncloseaiPrefix = /^uncloseai\//i.test(modelStr);
     const hasDahlPrefix = /^dahl\//i.test(modelStr);
     const hasBlockrunPrefix = /^blockrun\//i.test(modelStr);
+    if (/^grexlabs\//i.test(modelStr)) {
+      return await forwardGrexlabs(req, res, '/v1/chat/completions', body);
+    }
 
     // --- Blockrun/UncloseAI/Dahl 요청 처리 (kilo/zen 키 체계와 완전 무관 — 클라이언트가 보낸
     // Authorization은 무시하고 각 업스트림에 맞는 인증을 여기서 직접 구성한다) ---
@@ -2165,7 +2281,8 @@ let upstreamBody = applyVariant(applyMuseDefaults({ ...body, model: upstreamMode
     if (/deepseek/i.test(upstreamModel) && upstreamBody.response_format) {
       delete upstreamBody.response_format;
     }
-    const targetChatUrl = getUpstreamUrl('/chat/completions', isFreeTier);
+    const reqUpstream = resolveReqUpstream(req);
+    const targetChatUrl = getUpstreamUrl('/chat/completions', isFreeTier, reqUpstream);
 
     try {
       let fetchRes;
@@ -2291,6 +2408,9 @@ let upstreamBody = applyVariant(applyMuseDefaults({ ...body, model: upstreamMode
     let body; const rawBody = Buffer.concat(chunks).toString('utf-8'); try { body = JSON.parse(rawBody || '{}'); } catch { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: 'Invalid JSON' } })); }
     applyMinTokens(body);
     if (!body.model) { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: 'model required' } })); }
+    if (/^grexlabs\//i.test(String(body.model || ''))) {
+      return await forwardGrexlabs(req, res, '/v1/messages', body);
+    }
     
     const zenApiKey = (isZen && clientKey) ? clientKey : (process.env.OPENCODE_API_KEY || null);
     const { upstreamModel, variant } = parseModel(body.model);
@@ -2420,6 +2540,9 @@ let upstreamBody = applyVariant(applyMuseDefaults({ ...body, model: upstreamMode
     
     applyMinTokens(body);
     if (!body.model) { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'model required' } })); }
+    if (/^grexlabs\//i.test(String(body.model || ''))) {
+      return await forwardGrexlabs(req, res, '/v1/responses', body);
+    }
     
     const zenApiKey = (isZen && clientKey) ? clientKey : (process.env.OPENCODE_API_KEY || null);
     const { upstreamModel, variant } = parseModel(body.model);
@@ -2896,6 +3019,26 @@ let upstreamBody = applyVariant(applyMuseDefaults({ ...body, model: upstreamMode
       res.writeHead(502, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ error: { message: e.message } }));
     }
+  }
+
+  if (pathname === '/grexlabs/v1/models') {
+    try {
+      const models = await getGrexlabsModels();
+      const data = models.map(m => ({ ...m, id: m.id.replace(/^grexlabs\//, '') }));
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      return res.end(JSON.stringify({ object: 'list', data }));
+    } catch (e) {
+      res.writeHead(502, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: { message: e.message } }));
+    }
+  }
+
+  if (req.method === 'POST' && (pathname === '/grexlabs/v1/chat/completions' || pathname === '/grexlabs/v1/messages' || pathname === '/grexlabs/v1/responses')) {
+    const rawBody = Buffer.concat(chunks).toString('utf-8');
+    let body; try { body = JSON.parse(rawBody || '{}'); } catch { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'Invalid JSON' } })); }
+    if (!body.model) { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'model required' } })); }
+    const subPath = pathname.slice('/grexlabs'.length);
+    return await forwardGrexlabs(req, res, subPath, body);
   }
 
   res.writeHead(404, { 'Content-Type': 'application/json' });
